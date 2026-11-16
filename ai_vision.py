@@ -17,6 +17,7 @@ import tempfile
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import pymupdf
 from PIL import Image
 from openai import OpenAI, OpenAIError
 from hallucination_detector import HallucinationDetector
@@ -25,6 +26,8 @@ MAX_TRANSCRIPTION_CHARS = 20000
 REGION_MAX_HEIGHT = 1800
 LAYOUT_CLASSIFICATION_MAX_TOKENS = 300
 REGION_OVERLAP = 24
+SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".bmp", ".webp"}
+SUPPORTED_DOCUMENT_EXTENSIONS = SUPPORTED_IMAGE_EXTENSIONS | {".pdf"}
 
 # OpenAI API pricing (as of 2024 - verify current rates)
 PRICING = {
@@ -37,6 +40,39 @@ PRICING = {
         'output_tokens': 0.015 / 1000,    # $0.015 per 1K tokens
     }
 }
+
+
+def load_api_key() -> str:
+    """Load and validate the API key before the HTTP client uses it."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError(
+            "OPENAI_API_KEY environment variable is not set. "
+            "Set it to the API key value without a leading or trailing quote."
+        )
+
+    quote_pairs = {
+        ('"', '"'),
+        ("'", "'"),
+        ("\u201c", "\u201d"),
+        ("\u2018", "\u2019"),
+    }
+    if len(api_key) >= 2 and (api_key[0], api_key[-1]) in quote_pairs:
+        api_key = api_key[1:-1].strip()
+
+    try:
+        api_key.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            "OPENAI_API_KEY contains non-ASCII characters. "
+            "Copy only the key value using straight quotes in the shell, "
+            "for example: export OPENAI_API_KEY='sk-...'."
+        ) from exc
+
+    if not api_key:
+        raise ValueError("OPENAI_API_KEY is empty after removing surrounding quotes.")
+    return api_key
+
 
 class TokenTracker:
     """Track token usage and calculate costs for OpenAI API calls."""
@@ -97,6 +133,32 @@ def encode_image_to_base64(image_path: str) -> str:
     """
     with open(image_path, "rb") as image_file:
         return base64.b64encode(image_file.read()).decode('utf-8')
+
+
+def render_pdf_pages(
+    pdf_path: Path,
+    output_dir: Path,
+    dpi: int = 200,
+) -> List[Path]:
+    """Render each PDF page to a PNG that can be sent to the vision API."""
+    if dpi <= 0:
+        raise ValueError("PDF DPI must be greater than zero.")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rendered_pages: List[Path] = []
+    scale = dpi / 72
+
+    with pymupdf.open(pdf_path) as document:
+        for page_number, page in enumerate(document, 1):
+            pixmap = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale),
+                alpha=False,
+            )
+            page_path = output_dir / f"{pdf_path.stem}_page_{page_number:03d}.png"
+            pixmap.save(page_path)
+            rendered_pages.append(page_path)
+
+    return rendered_pages
 
 def optimize_image_for_api(image_path: str, max_size: Tuple[int, int] = (2048, 2048)) -> str:
     """
@@ -818,6 +880,7 @@ def save_transcription(
     transcribed_text: str,
     output_dir: str,
     analysis_results: Optional[Dict[str, Any]] = None,
+    source_name: Optional[str] = None,
 ) -> Optional[str]:
     """
     Save transcribed text to a file with hallucination analysis.
@@ -840,7 +903,7 @@ def save_transcription(
         
         # Save transcription with metadata
         with open(output_file, 'w', encoding='utf-8') as f:
-            f.write(f"Source Image: {image_name}\n")
+            f.write(f"Source Image: {source_name or image_name}\n")
             f.write(f"Transcription Date: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
             
             # Add hallucination analysis if available
@@ -882,6 +945,7 @@ def save_verification_report(
     image_path: str,
     verification_report: str,
     output_dir: str,
+    source_name: Optional[str] = None,
 ) -> Optional[str]:
     """Save the independent verification report beside its transcription."""
     try:
@@ -890,7 +954,7 @@ def save_verification_report(
             f"{Path(image_path).stem}_verification.txt",
         )
         with open(output_file, "w", encoding="utf-8") as file:
-            file.write(f"Source Image: {Path(image_path).name}\n")
+            file.write(f"Source Image: {source_name or Path(image_path).name}\n")
             file.write(f"Verification Date: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
             file.write("=" * 60 + "\n\n")
             file.write(verification_report)
@@ -1001,6 +1065,12 @@ def parse_args() -> argparse.Namespace:
         default=2048,
         help="Maximum width or height sent to the API (default: 2048)",
     )
+    parser.add_argument(
+        "--pdf-dpi",
+        type=int,
+        default=200,
+        help="Resolution used when rendering PDF pages (default: 200)",
+    )
     return parser.parse_args()
 
 def main() -> int:
@@ -1013,16 +1083,18 @@ def main() -> int:
     if args.delay < 0:
         print("Error: --delay cannot be negative.")
         return 2
+    if args.pdf_dpi <= 0:
+        print("Error: --pdf-dpi must be greater than zero.")
+        return 2
 
     # Initialize hallucination detector
     detector = HallucinationDetector()
     
     # Check for API key
-    api_key = os.getenv('OPENAI_API_KEY')
-    if not api_key:
-        print("Error: OPENAI_API_KEY environment variable not set.")
-        print("Please set your OpenAI API key:")
-        print("export OPENAI_API_KEY='your-api-key-here'")
+    try:
+        api_key = load_api_key()
+    except ValueError as exc:
+        print(f"Error: {exc}")
         return 2
     
     # Initialize OpenAI client
@@ -1075,111 +1147,140 @@ def main() -> int:
         print(f"  Output directory: {output_dir}")
         
         # Get all image files for this folder
-        image_extensions = {'.jpg', '.jpeg', '.png', '.tiff', '.bmp', '.webp'}
+        document_extensions = SUPPORTED_DOCUMENT_EXTENSIONS
         image_iterator = images_dir.rglob("*") if args.recursive else images_dir.iterdir()
-        image_files = sorted(
+        document_files = sorted(
             (
                 f for f in image_iterator
-                if f.is_file() and f.suffix.lower() in image_extensions
+                if f.is_file() and f.suffix.lower() in document_extensions
             ),
             key=lambda path: path.name.lower(),
         )
         
-        if not image_files:
-            print(f"  No image files found in {images_dir}")
+        if not document_files:
+            print(f"  No supported image or PDF files found in {images_dir}")
             print()
             continue
         
-        print(f"  Found {len(image_files)} image files:")
-        for img_file in image_files:
-            print(f"    - {img_file.name}")
+        print(f"  Found {len(document_files)} image/PDF files:")
+        for document_file in document_files:
+            print(f"    - {document_file.name}")
         print()
         
-        # Process each image in this folder
+        # Process each document in this folder.
         folder_results = []
         
-        for i, img_file in enumerate(image_files, 1):
-            print(f"  [{i}/{len(image_files)}] Processing: {img_file.name}")
-            
-            # Extract text using AI vision with hallucination detection
-            transcribed_text, analysis_results = transcribe_image(
-                str(img_file),
-                client,
-                tracker,
-                detector,
-                model=args.model,
-                max_image_size=(args.max_image_size, args.max_image_size),
-            )
+        with tempfile.TemporaryDirectory(prefix="ai_vision_pdf_") as pdf_temp_dir:
+            for i, document_file in enumerate(document_files, 1):
+                print(f"  [{i}/{len(document_files)}] Processing: {document_file.name}")
+                source_name = document_file.name
+                if document_file.suffix.lower() == ".pdf":
+                    try:
+                        page_files = render_pdf_pages(
+                            document_file,
+                            Path(pdf_temp_dir) / document_file.stem,
+                            args.pdf_dpi,
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        print(f"    Error rendering PDF: {exc}")
+                        continue
+                    if not page_files:
+                        print("    Error: PDF contains no pages.")
+                        continue
+                else:
+                    page_files = [document_file]
 
-            verification_report: Optional[str] = None
-            if not transcribed_text.startswith("[ERROR:"):
-                print("    Running verification pass...")
-                verification_report = verify_transcription_with_ai_vision(
-                    str(img_file),
-                    transcribed_text,
-                    client,
-                    tracker,
-                    model=verification_model,
-                    max_image_size=(args.max_image_size, args.max_image_size),
-                )
+                for page_number, img_file in enumerate(page_files, 1):
+                    page_source_name = source_name
+                    if len(page_files) > 1 or document_file.suffix.lower() == ".pdf":
+                        page_source_name = f"{source_name} (page {page_number})"
+                    if len(page_files) > 1:
+                        print(f"    Page {page_number}/{len(page_files)}")
+            
+                    # Extract text using AI vision with hallucination detection
+                    transcribed_text, analysis_results = transcribe_image(
+                        str(img_file),
+                        client,
+                        tracker,
+                        detector,
+                        model=args.model,
+                        max_image_size=(args.max_image_size, args.max_image_size),
+                    )
 
-            # Preserve flagged text and leave the review decision to a person.
-            if analysis_results['needs_review']:
-                print("  ⚠️ Quality issues detected:")
-                for reason in analysis_results['review_reasons']:
-                    print(f"    - {reason}")
-                print("  Preserving text and marking it for review...")
-                transcribed_text = detector.clean_hallucinations(transcribed_text)
-            
-            # Preserve subdirectory structure during recursive runs.
-            image_output_dir = output_dir
-            if args.recursive:
-                relative_parent = img_file.parent.relative_to(input_dir)
-                image_output_dir = output_dir / relative_parent
-            image_output_dir.mkdir(parents=True, exist_ok=True)
+                    verification_report: Optional[str] = None
+                    if not transcribed_text.startswith("[ERROR:"):
+                        print("    Running verification pass...")
+                        verification_report = verify_transcription_with_ai_vision(
+                            str(img_file),
+                            transcribed_text,
+                            client,
+                            tracker,
+                            model=verification_model,
+                            max_image_size=(args.max_image_size, args.max_image_size),
+                        )
 
-            # Save transcription
-            output_file = save_transcription(
-                str(img_file),
-                transcribed_text,
-                str(image_output_dir),
-                analysis_results,
-            )
-            verification_file = None
-            if verification_report is not None:
-                verification_file = save_verification_report(
-                    str(img_file),
-                    verification_report,
-                    str(image_output_dir),
-                )
+                    # Preserve flagged text and leave the review decision to a person.
+                    if analysis_results['needs_review']:
+                        print("  ⚠️ Quality issues detected:")
+                        for reason in analysis_results['review_reasons']:
+                            print(f"    - {reason}")
+                        print("  Preserving text and marking it for review...")
+                        transcribed_text = detector.clean_hallucinations(transcribed_text)
             
-            if output_file:
-                print(f"    Saved to: {Path(output_file).name}")
-                if verification_file:
-                    print(f"    Verification saved to: {Path(verification_file).name}")
-                print(f"    Text length: {len(transcribed_text)} characters")
-            else:
-                print("    Error: Could not save transcription")
+                    # Preserve subdirectory structure during recursive runs.
+                    image_output_dir = output_dir
+                    if args.recursive:
+                        relative_parent = document_file.parent.relative_to(input_dir)
+                        image_output_dir = output_dir / relative_parent
+                    image_output_dir.mkdir(parents=True, exist_ok=True)
+
+                    # Save transcription
+                    output_file = save_transcription(
+                        str(img_file),
+                        transcribed_text,
+                        str(image_output_dir),
+                        analysis_results,
+                        source_name=page_source_name,
+                    )
+                    verification_file = None
+                    if verification_report is not None:
+                        verification_file = save_verification_report(
+                            str(img_file),
+                            verification_report,
+                            str(image_output_dir),
+                            source_name=page_source_name,
+                        )
             
-            # Show preview of transcribed text
-            if transcribed_text and not transcribed_text.startswith('[ERROR'):
-                preview = transcribed_text[:150].replace('\n', ' ').strip()
-                print(f"    Preview: {preview}{'...' if len(transcribed_text) > 150 else ''}")
+                    if output_file:
+                        print(f"    Saved to: {Path(output_file).name}")
+                        if verification_file:
+                            print(f"    Verification saved to: {Path(verification_file).name}")
+                        print(f"    Text length: {len(transcribed_text)} characters")
+                    else:
+                        print("    Error: Could not save transcription")
             
-            # Only append results if we successfully saved the file
-            if output_file:
-                folder_results.append({
-                    'image': img_file.name,
-                    'text': transcribed_text,
-                    'output_file': str(output_file),
-                    'verification_file': str(verification_file) if verification_file else None,
-                    'verification_report': verification_report,
-                    'analysis': analysis_results
-                })
+                    # Show preview of transcribed text
+                    if transcribed_text and not transcribed_text.startswith('[ERROR'):
+                        preview = transcribed_text[:150].replace('\n', ' ').strip()
+                        print(f"    Preview: {preview}{'...' if len(transcribed_text) > 150 else ''}")
             
-            # Small delay to respect API rate limits
-            if i < len(image_files) and args.delay:
-                time.sleep(args.delay)
+                    # Only append results if we successfully saved the file
+                    if output_file:
+                        folder_results.append({
+                            'image': page_source_name,
+                            'text': transcribed_text,
+                            'output_file': str(output_file),
+                            'verification_file': str(verification_file) if verification_file else None,
+                            'verification_report': verification_report,
+                            'analysis': analysis_results
+                        })
+            
+                    # Small delay to respect API rate limits
+                    if (
+                        i < len(document_files)
+                        or page_number < len(page_files)
+                    ) and args.delay:
+                        time.sleep(args.delay)
         
         # Store results for this folder
         all_results[folder_name] = {
