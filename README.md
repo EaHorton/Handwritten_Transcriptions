@@ -25,6 +25,66 @@ Always compare it with the original image. This is especially important for
 deeds, contracts, legal records, names, dates, numbers, and financial
 information.
 
+## Compare transcriptions with ground truth
+
+`evaluate_transcriptions.py` compares each
+`my-documents/test-transcriptions/*_raw_transcription.txt` file with the
+matching `ground_truth/*_gt.txt` file. Files are paired by their shared
+document name, such as `dupickens_b-1_218`. The evaluator reports character
+and word accuracy, order-insensitive content precision/recall/F1, block-level
+F1, edit distances, and aggregate scores.
+
+Generated raw-file metadata and presentation markup such as highlighting
+markers are ignored. Whitespace differences are also ignored; the actual
+transcribed characters and words are compared.
+
+Run it from the repository root:
+
+```bash
+python evaluate_transcriptions.py
+```
+
+To evaluate one document:
+
+```bash
+python evaluate_transcriptions.py --file dupickens_b-1_218
+```
+
+To show where the AI differs from the ground truth, use a word-level
+discrepancy report. Each entry identifies whether words were inserted, deleted,
+or replaced, and prints the AI and ground-truth text for that location:
+
+```bash
+python evaluate_transcriptions.py \
+  --file dupickens_b-1_218 \
+  --show-differences
+```
+
+The report shows up to 50 differences per file by default. Change that limit
+with `--max-differences`, for example `--max-differences 200`.
+
+Use `--raw-dir` and `--ground-truth-dir` when the files are stored elsewhere.
+
+The default `linear` mode measures words in reading order. For documents with
+columns or tables, use `content` mode to make the primary score
+order-insensitive, or `blocks` mode to compare paragraph-like blocks:
+
+```bash
+python evaluate_transcriptions.py --mode content
+python evaluate_transcriptions.py --mode blocks
+```
+
+The evaluator joins words split across a line-ending hyphen, such as
+`accord-` followed by `ing`, before scoring. To treat the historical long s
+(`ſ`) as modern `s`, use:
+
+```bash
+python evaluate_transcriptions.py --normalize-historical
+```
+
+The report still includes all score types, so layout-related differences can
+be distinguished from missing or misread text.
+
 API requests may cost money. The amount depends on the model, image size, and
 number of images. Review OpenAI’s current pricing before processing a large
 collection.
@@ -125,6 +185,10 @@ The script accepts these image types:
 - `.bmp`
 - `.webp`
 
+It also accepts `.pdf` files. Each PDF page is rendered to an image and
+transcribed separately in page order. Use `--pdf-dpi` to change the rendering
+resolution; the default is 200 DPI.
+
 Use clear, high-resolution images where possible. Make sure the writing is
 upright, well lit, and not unnecessarily cropped. The script can resize very
 large images before sending them to the API, but it cannot fix an image that
@@ -188,6 +252,11 @@ Set the key in the current terminal session.
 ```bash
 export OPENAI_API_KEY="paste-your-api-key-here"
 ```
+
+Use ordinary straight quotes when copying the command. The program accepts
+accidental matching quote pairs around the value, including typographic quotes,
+but rejects non-ASCII characters inside the key before sending a request. This
+prevents an obscure encoding error from being reported for every document.
 
 ### Windows PowerShell
 
@@ -280,7 +349,7 @@ my-transcriptions/
 For an image named `page-001.jpg`, the script creates:
 
 ```text
-page-001_transcription.txt
+page-001_raw_transcription.txt
 page-001_verification.txt
 ```
 
@@ -291,12 +360,41 @@ Each transcription includes:
 - Quality-review information.
 - The model’s transcribed text.
 
+The raw transcription is the unmodified first-pass output. Dense or tall pages
+are automatically split into horizontal regions and transcribed separately
+before being combined in order. Region boundaries are labeled in the raw
+output so they can be checked against the image.
+
+Before transcription, each page now receives a layout-classification pass.
+Pages with visible grids, ledgers, schedules, or aligned repeated columns use
+a table-specific prompt: the model reads one physical row at a time and emits
+tab-separated cells without inventing placeholder cells. The classifier
+distinguishes full-page tables from `mixed` pages that contain a bounded table
+and surrounding prose; ordinary paragraphs keep the standard transcription
+prompt. If a model still emits the forbidden `[blank]` placeholder, the
+placeholder-only rows are removed and the result is explicitly flagged for
+human review. Table and mixed pages are always marked for review because row
+and column alignment must be checked against the image; the classifier result
+is recorded in the processing results.
+
 The verification file is produced by a second vision-model request. It
 compares the original image with the first transcription and reports possible
 missing words, added words, spelling errors, incorrect names or numbers,
 omitted marginal notes, and layout or reading-order problems. It does not
 silently rewrite the transcription. The original image remains authoritative,
 so a person should review every flagged item.
+
+No human-reviewed file is created automatically. Human-review folders remain
+empty until a person compares the raw transcription and verification report
+with the original image and saves a reviewed transcription there. This keeps
+the raw AI output separate and prevents an unreviewed result from looking
+final.
+
+The script also flags suspicious repeated lines and long repeated phrases.
+Repeated content is not automatically deleted because a deed may legitimately
+repeat legal language. Very large first-pass responses are rejected by a
+character safeguard and marked for review rather than being treated as a
+normal transcription.
 
 The output directory also contains:
 
@@ -323,6 +421,21 @@ may increase processing time and cost.
 ```bash
 python ai_vision.py --input-dir PATH_TO_DOCUMENTS --output-dir PATH_TO_OUTPUT --recursive
 ```
+
+### Process one image
+
+Use `transcribe_single.py` when you want to test one document without
+processing the other images in its folder:
+
+```bash
+python transcribe_single.py \
+  "/path/to/document.jpg" \
+  --output-dir "/path/to/test-output"
+```
+
+This uses the same layout classification, ordered map/prose region
+transcription, verification pass, review flags, and usage summary as
+`ai_vision.py`.
 
 ### Process without a pause between images
 
