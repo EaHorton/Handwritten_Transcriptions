@@ -26,7 +26,7 @@ MAX_TRANSCRIPTION_CHARS = 20000
 REGION_MAX_HEIGHT = 1800
 LAYOUT_CLASSIFICATION_MAX_TOKENS = 300
 REGION_OVERLAP = 24
-SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".bmp", ".webp"}
+SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 SUPPORTED_DOCUMENT_EXTENSIONS = SUPPORTED_IMAGE_EXTENSIONS | {".pdf"}
 
 # OpenAI API pricing (as of 2024 - verify current rates)
