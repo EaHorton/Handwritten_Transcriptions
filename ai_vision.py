@@ -162,35 +162,55 @@ def render_pdf_pages(
 
 def optimize_image_for_api(image_path: str, max_size: Tuple[int, int] = (2048, 2048)) -> str:
     """
-    Optimize image size for API while maintaining quality.
+    Convert TIFFs to PNG and resize images for API while maintaining quality.
     
     Args:
         image_path (str): Path to the original image
         max_size (Tuple[int, int]): Maximum dimensions (width, height)
         
     Returns:
-        str: Path to optimized image (or original if no optimization needed)
+        str: Path to the API-ready image (or original if no optimization needed)
     """
+    source_path = Path(image_path)
+    is_tiff = source_path.suffix.lower() in {".tif", ".tiff"}
+    optimized_path: Optional[str] = None
     try:
         with Image.open(image_path) as img:
-            # Check if image needs resizing
-            if img.size[0] <= max_size[0] and img.size[1] <= max_size[1]:
+            needs_resize = (
+                img.size[0] > max_size[0] or img.size[1] > max_size[1]
+            )
+            if not needs_resize and not is_tiff:
                 return image_path
 
+            if needs_resize:
+                ratio = min(
+                    max_size[0] / img.size[0],
+                    max_size[1] / img.size[1],
+                )
+                new_size = (
+                    int(img.size[0] * ratio),
+                    int(img.size[1] * ratio),
+                )
+                optimized_img = img.resize(new_size, Image.Resampling.LANCZOS)
+            else:
+                optimized_img = img.copy()
 
-            # Calculate new size maintaining aspect ratio
-            ratio = min(max_size[0] / img.size[0], max_size[1] / img.size[1])
-            new_size = (int(img.size[0] * ratio), int(img.size[1] * ratio))
-            
-            # Resize and save optimized version
-            optimized_img = img.resize(new_size, Image.Resampling.LANCZOS)
-            source_path = Path(image_path)
-            optimized_path = str(
-                source_path.with_name(f"{source_path.stem}_optimized{source_path.suffix}")
-            )
-            
-            # Convert to RGB if necessary for JPEG
-            if optimized_img.mode != 'RGB' and optimized_path.lower().endswith(('.jpg', '.jpeg')):
+            if is_tiff:
+                with tempfile.NamedTemporaryFile(
+                    suffix=".png", delete=False
+                ) as converted_file:
+                    optimized_path = converted_file.name
+                optimized_img = optimized_img.convert("RGB")
+            else:
+                optimized_path = str(
+                    source_path.with_name(
+                        f"{source_path.stem}_optimized{source_path.suffix}"
+                    )
+                )
+            if (
+                optimized_img.mode != "RGB"
+                and optimized_path.lower().endswith((".jpg", ".jpeg"))
+            ):
                 optimized_img = optimized_img.convert('RGB')
             
             save_options: Dict[str, Any] = {}
@@ -200,6 +220,10 @@ def optimize_image_for_api(image_path: str, max_size: Tuple[int, int] = (2048, 2
             return optimized_path
             
     except Exception as e:
+        if optimized_path and os.path.exists(optimized_path):
+            os.remove(optimized_path)
+        if is_tiff:
+            raise ValueError(f"Could not convert TIFF image {image_path}: {e}") from e
         print(f"Warning: Could not optimize image {image_path}: {e}")
         return image_path
 
