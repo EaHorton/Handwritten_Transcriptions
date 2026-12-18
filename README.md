@@ -181,7 +181,7 @@ The script accepts these image types:
 
 - `.jpg` and `.jpeg`
 - `.png`
-- `.tiff`
+- `.tif` and `.tiff`
 - `.bmp`
 - `.webp`
 

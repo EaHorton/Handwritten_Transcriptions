@@ -21,7 +21,7 @@ from ai_vision import (
 from hallucination_detector import HallucinationDetector
 
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".bmp", ".webp"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
 
 
 def parse_args() -> argparse.Namespace:
